@@ -46,6 +46,7 @@
 
           meta = {
             description = "Toggle screen + audio recording into a Telegram-friendly MP4";
+            license = pkgs.lib.licenses.mit;
             mainProgram = "screencap";
             platforms = pkgs.lib.platforms.linux;
           };
