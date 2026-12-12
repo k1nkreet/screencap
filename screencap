@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# screencap - record the screen with sound into a Telegram-friendly MP4.
+#
+#   screencap            toggle: start if idle, stop if recording
+#   screencap start      start recording
+#   screencap stop       stop recording and finalize the file
+#   screencap status     exit 0 if recording, 1 otherwise
+#
+# Options for start/toggle:
+#   -m, --mic            also record the microphone (mixed with system sound)
+#   -o, --output NAME    record only one monitor (xrandr name, e.g. DP-1)
+#
+# Environment:
+#   SCREENCAP_DIR     where videos go            (default: ~/Video)
+#   SCREENCAP_HEIGHT  max video height in pixels (default: 1440, 0 = no scaling)
+#   SCREENCAP_FPS     frame rate                 (default: 30)
+#   SCREENCAP_CRF     x264 quality, lower=better (default: 26)
+
+set -euo pipefail
+
+DIR=${SCREENCAP_DIR:-$HOME/Video}
+MAX_H=${SCREENCAP_HEIGHT:-1440}
+FPS=${SCREENCAP_FPS:-30}
+CRF=${SCREENCAP_CRF:-26}
+
+STATE=${XDG_RUNTIME_DIR:-/tmp}/screencap
+PIDFILE=$STATE/pid
+OUTFILE=$STATE/out
+LOG=$STATE/ffmpeg.log
+
+export DISPLAY=${DISPLAY:-:0}
+
+notify() {
+    local timeout=$1; shift
+    if command -v dunstify >/dev/null; then
+        dunstify -a screencap -r 7341 -t "$timeout" "$@" || true
+    elif command -v notify-send >/dev/null; then
+        notify-send -a screencap -t "$timeout" "$@" || true
+    fi
+    echo "$*"
+}
+
+die() { notify 5000 "screencap: $*" >&2; exit 1; }
+
+# ffmpeg from PATH, or straight from nixpkgs if it is not installed.
+ffmpeg_cmd() {
+    if command -v ffmpeg >/dev/null && ffmpeg -hide_banner -devices 2>/dev/null | grep -q x11grab; then
+        FFMPEG=(ffmpeg)
+    elif command -v nix >/dev/null; then
+        # plain nixpkgs#ffmpeg is built without X11 capture; ffmpeg-full has it
+        FFMPEG=(nix shell nixpkgs#ffmpeg-full -c ffmpeg)
+    else
+        die "ffmpeg with x11grab support not found"
+    fi
+}
+
+running() {
+    [[ -f $PIDFILE ]] && kill -0 "$(<"$PIDFILE")" 2>/dev/null
+}
+
+# Prints "WxH+X+Y" of a monitor, or of the whole X screen if no name given.
+geometry() {
+    local name=${1:-} geo
+    if [[ -n $name ]]; then
+        geo=$(xrandr | awk -v n="$name" '$1 == n && $2 == "connected" {
+            for (i = 3; i <= NF; i++) if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) { print $i; exit }
+        }')
+        [[ -n $geo ]] || die "monitor '$name' is not active"
+    else
+        geo=$(xrandr | sed -n 's/^Screen 0:.*current \([0-9]*\) x \([0-9]*\),.*/\1x\2+0+0/p')
+        [[ -n $geo ]] || die "cannot detect screen size"
+    fi
+    echo "$geo"
+}
+
+start() {
+    local mic=0 output=""
+    while (($#)); do
+        case $1 in
+            -m|--mic) mic=1 ;;
+            -o|--output) output=${2:?--output needs a monitor name}; shift ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift
+    done
+
+    running && die "already recording"
+    ffmpeg_cmd
+    mkdir -p "$DIR" "$STATE"
+
+    local geo size pos
+    geo=$(geometry "$output")
+    size=${geo%%+*}
+    pos=${geo#*+}; pos=${pos/+/,}
+
+    local name tmp
+    name=$(date +%Y-%m-%d_%H-%M-%S)
+    tmp=$DIR/.$name.mkv            # crash-safe container, remuxed to mp4 on stop
+    echo "$DIR/$name.mp4" >"$OUTFILE"
+
+    local scale="scale=-2:'min($MAX_H,ih)':flags=bicubic,"
+    [[ $MAX_H == 0 ]] && scale="scale=trunc(iw/2)*2:trunc(ih/2)*2,"
+
+    # Video and audio must go through SEPARATE filter graphs: in a shared graph
+    # the bursty pulse input stalls the video branch and frames get dropped
+    # (measured ~17 fps instead of 30).
+    local inputs=(
+        -f pulse -thread_queue_size 1024 -i @DEFAULT_MONITOR@
+        -f x11grab -thread_queue_size 1024 -framerate "$FPS" -video_size "$size" -i "$DISPLAY+$pos"
+    )
+    local vfilter="[1:v]${scale}format=yuv420p[v]"
+    local afilter="[0:a]aresample=async=1[a]"
+    if ((mic)); then
+        inputs+=(-f pulse -thread_queue_size 1024 -i @DEFAULT_SOURCE@)
+        afilter="[0:a][2:a]amix=inputs=2:duration=longest:normalize=0,aresample=async=1[a]"
+    fi
+
+    notify 1000 "● Recording started"
+    sleep 1.2   # let the notification disappear before capture begins
+
+    setsid "${FFMPEG[@]}" -hide_banner -loglevel warning -nostdin -y \
+        "${inputs[@]}" \
+        -filter_complex "$vfilter" -filter_complex "$afilter" -map "[v]" -map "[a]" \
+        -c:v libx264 -preset veryfast -crf "$CRF" -g $((FPS * 2)) -fps_mode cfr \
+        -c:a aac -b:a 128k -ac 2 \
+        "$tmp" >"$LOG" 2>&1 &
+    echo $! >"$PIDFILE"
+    echo "$tmp" >"$STATE/tmp"
+
+    sleep 1
+    if ! running; then
+        rm -f "$PIDFILE"
+        die "ffmpeg failed to start, see $LOG"
+    fi
+}
+
+stop() {
+    running || die "not recording"
+    ffmpeg_cmd
+    local pid tmp out
+    pid=$(<"$PIDFILE"); tmp=$(<"$STATE/tmp"); out=$(<"$OUTFILE")
+
+    kill -INT "$pid"
+    for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill -TERM "$pid" && sleep 0.5
+    rm -f "$PIDFILE"
+
+    [[ -s $tmp ]] || die "nothing was recorded, see $LOG"
+
+    # Remux to MP4 with the index up front so Telegram can preview and stream it.
+    if "${FFMPEG[@]}" -hide_banner -loglevel error -nostdin -y -i "$tmp" \
+            -c copy -movflags +faststart "$out" >>"$LOG" 2>&1; then
+        rm -f "$tmp"
+    else
+        die "finalizing failed, raw recording kept at $tmp"
+    fi
+
+    # Put the file on the clipboard: Ctrl+V in a Telegram chat attaches it.
+    if command -v xclip >/dev/null; then
+        printf 'file://%s\n' "$out" | xclip -selection clipboard -t text/uri-list || true
+    fi
+
+    notify 5000 "■ Recording saved" "$out ($(du -h "$out" | cut -f1))"
+}
+
+cmd=${1:-toggle}
+[[ $cmd == -* ]] && cmd=toggle || shift || true
+
+case $cmd in
+    toggle) if running; then stop; else start "$@"; fi ;;
+    start)  start "$@" ;;
+    stop)   stop ;;
+    status) if running; then echo recording; else echo idle; exit 1; fi ;;
+    -h|--help|help) sed -n '2,/^$/s/^# \{0,1\}//p' "$0" ;;
+    *) die "unknown command: $cmd" ;;
+esac
